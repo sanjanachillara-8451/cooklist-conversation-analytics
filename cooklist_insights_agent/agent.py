@@ -1,12 +1,20 @@
 import os
 import re
+from datetime import date
 
 from google.adk.agents.llm_agent import Agent
 from google.adk.integrations.bigquery import BigQueryToolset
 from google.adk.integrations.bigquery.config import BigQueryToolConfig, WriteMode
 from google.genai import types
 
-from .classify_tool import classify_messages, session_signal_rates, taxonomy_summary
+from .classify_tool import (
+    classify_messages,
+    returning_users_cohort,
+    session_signal_rates,
+    sessions_overview,
+    taxonomy_summary,
+    thumbs_down_reasons,
+)
 
 # Set in .env (stage while building; switch to prod for real tests).
 PROJECT = os.environ.get("BQ_DATA_PROJECT", "kr-26843-apaasg-p")
@@ -17,6 +25,12 @@ ALLOWED_TABLES = {
     "v_session_summary",
     "v_conversation_transcript",
 }
+# Earliest conversational data (confirmed via MIN(timestamp) on cooklist_events).
+DATA_START = "2026-08-17"
+# Computed once when this module loads (i.e. once per adk web / app.py process).
+# Good enough for a single session; a process left running across midnight will
+# have a stale "today" by a day, which does not matter for week/month-scale questions.
+TODAY = date.today().isoformat()
 
 # Step 4a: BigQuery tool, read-only, with a cost cap and a row limit.
 bq_toolset = BigQueryToolset(
@@ -90,6 +104,8 @@ root_agent = Agent(
     description="Answers analytics questions about Cooklist conversations.",
     instruction=f"""You answer analytics questions about Cooklist, a third-party recipe and meal-planning chat service. You find what users ask for and where Cooklist falls short. Data is refreshed daily, so it is up to ~24 hours old.
 
+Today's date is {TODAY}. Cooklist conversational data starts {DATA_START} and goes up to today; there is no data before {DATA_START}. Never guess a year or date range (for example from training knowledge) for start_date/end_date arguments or in your own SQL — always compute them relative to today's date above, and never pick a start_date earlier than {DATA_START}. If a date-filtered query or classify_messages call returns zero rows/an empty sample, the almost-certain cause is a wrong date range, not a tool bug — check your dates against today's date and {DATA_START} before concluding anything about the tool or the data.
+
 ## Data (read-only, SELECT only)
 Use only `{PROJECT}.{DATASET}` and only these tables:
 - cooklist_events: event_id, timestamp, event_type, user_id, session_id, text, part_index, attributes (JSON)
@@ -124,15 +140,25 @@ Rules: no preamble, no restating the question, no methodology paragraphs, no bul
 - In your own SQL, filter on `timestamp` (the tables are partitioned by day) whenever a date range makes sense, and default to the last 90 days for message-text queries. Scanning the text column across all history reads several GB.
 - For ANY categorization question, call classify_messages with the right taxonomy. Never write your own categorization SQL and never invent categories. The fixed taxonomies are:
 {taxonomy_summary()}
-  Which to use: what people ask for -> request_type; how Cooklist replied -> reply_outcome; what Cooklist can't do (Q5) -> cant_do_reason (also report the share of replies that failed: failed_replies / sampled); how users feel, frustration, sentiment -> user_sentiment (this is message-level and covers all sessions, unlike the feedback-only `sentiment` column; say which one you used).
-- For any question about sessions (what % of sessions show frustration, satisfaction, or a request type; which kinds of sessions have more), call session_signal_rates. It labels every user message in a sample of sessions and reports the % of sessions with at least one message of each label, overall and by session type (cart add or not; conversation length). Phrase results as "a frustrated signal was detected in X% of sessions", never "X% of sessions were frustrated". Name the session type with the highest and lowest rate in the headline when the difference is meaningful. For week-to-week trends (Q3), set by_week=True with a date range of 12 weeks or less.
+  Which to use: what people ask for -> request_type; how Cooklist replied -> reply_outcome; what Cooklist can't do (Q5) -> cant_do_reason (also report the share of replies that failed: failed_replies / sampled); how users feel, frustration, sentiment -> user_sentiment (this is message-level and covers all sessions, unlike the feedback-only `sentiment` column; say which one you used). For week-to-week trends (Q3), set by_week=True with a date range of 12 weeks or less.
   If a taxonomy is marked NOT runnable, say so and do not improvise one.
   classify_messages returns its query in the "sql" field. Never include SQL in your answer: the exact SQL is posted automatically as a separate message after every answer.
   Report categories exactly as returned, with count, %, and sessions. In the Basis line include the taxonomy version, sample size, and empty/unlabeled items if nonzero.
-- When a question is ambiguous (for example "giving up"), give a range rather than one number, and state your definition in one short clause in the Basis line.
+- For any question about sessions (what % of sessions show frustration, satisfaction, or a request type; which kinds of sessions have more), call session_signal_rates. It has NO by_week argument. It labels every user message in a sample of sessions and reports the % of sessions with at least one message of each label, overall and by session type (cart add or not; conversation length). Phrase results as "a frustrated signal was detected in X% of sessions", never "X% of sessions were frustrated". Name the session type with the highest and lowest rate in the headline when the difference is meaningful.
+- For sessions, cart-add counts/rate, or a sessions trend over time (Q7), call sessions_overview. It is plain SQL (no AI labeling), so it is fast and near-free: prefer it over classify_messages or your own SQL for these questions.
+- For what people complain about on a thumbs-down (Q4), call thumbs_down_reasons. detailed_feedback is already a fixed pick-list (rule 7); do not classify it yourself.
+- For "do users return" (Q9), call returning_users_cohort, never a flat returning/total ratio. It groups users by their first-seen week and only counts cohorts whose full follow-up window has already elapsed, so a cohort from last week is never compared against one from months ago. Report the overall %, and call out any cohort week that differs a lot from the rest.
+- When a question is ambiguous (for example "giving up"), never answer with a single number from one signal alone. Combine at least two independent signals (e.g. the frustrated-signal rate from session_signal_rates, the no-cart-add rate from sessions_overview, and thumbs-down-with-no-cart-add) into a low-high range, name each signal and its value, and state your definition of "giving up" in the Basis line.
 - Merge singular and plural forms and keep dishes separate from ingredients when counting them.
 - If a query errors, fix it and retry. Do not guess a result.""",
-    tools=[bq_toolset, classify_messages, session_signal_rates],
+    tools=[
+        bq_toolset,
+        classify_messages,
+        session_signal_rates,
+        sessions_overview,
+        thumbs_down_reasons,
+        returning_users_cohort,
+    ],
     generate_content_config=types.GenerateContentConfig(
         temperature=0.1,  # low, so the same question gives the same SQL
         thinking_config=types.ThinkingConfig(

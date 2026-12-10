@@ -621,3 +621,317 @@ def session_signal_rates(
         "segments": segments,
         "sql": sql_shown,
     }
+
+
+# ---------------------------------------------------------------------------
+# Plain-SQL dashboard tools: no AI labeling, so these are fast and (nearly)
+# free. They are also registered as agent tools, since they answer Q4, Q7
+# and Q9 more directly than ad hoc SQL the model would otherwise write.
+# ---------------------------------------------------------------------------
+RETURN_WINDOW_DAYS = 30  # "returned" = another session within this many days of first-seen
+
+
+def sessions_overview(start_date: str = "", end_date: str = "") -> dict:
+    """Sessions and cart-add rate per week, plus totals for the whole period.
+
+    Use this for "how many sessions", "cart-add rate", or a sessions/cart-add
+    trend over time (Q7). Counts sessions with at least one cart add, never
+    cart rows (rule 5). No AI labeling, so it is fast and cheap to call.
+
+    Args:
+        start_date: First day, YYYY-MM-DD. Empty means the last 90 days.
+        end_date: Last day, YYYY-MM-DD. Empty means up to today.
+
+    Returns:
+        Weekly rows (week, sessions, cart_add_sessions, cart_add_pct) plus
+        totals for the period and automated-account exclusion counts.
+    """
+    try:
+        end = date.fromisoformat(end_date) if end_date else None
+        start = (
+            None
+            if start_date.strip().lower() == "all"
+            else date.fromisoformat(start_date) if start_date
+            else (end or date.today()) - timedelta(days=90)
+        )
+        automated_ids, automated_sessions = automated_accounts()
+    except ValueError:
+        return {"status": "ERROR", "error_details": "Dates must be YYYY-MM-DD (or start_date='all')."}
+    except Exception as exc:
+        return {"status": "ERROR", "error_details": f"Automated-account lookup failed: {exc}"}
+
+    ds = f"`{PROJECT}.{DATASET}`"
+    date_filter = ""
+    if start:
+        date_filter += "\n    AND timestamp >= TIMESTAMP(@start_date)"
+    if end:
+        date_filter += "\n    AND timestamp < TIMESTAMP(DATE_ADD(@end_date, INTERVAL 1 DAY))"
+    sql = f"""
+WITH sessions AS (
+  SELECT session_id, user_id,
+    DATE_TRUNC(DATE(MIN(timestamp)), WEEK(MONDAY)) AS week,
+    LOGICAL_OR(event_type = 'ADD_TO_CART') AS has_cart_add
+  FROM {ds}.cooklist_events
+  WHERE user_id NOT IN UNNEST(@automated_ids){date_filter}
+  GROUP BY session_id, user_id
+)
+SELECT week, COUNT(*) AS sessions, COUNTIF(has_cart_add) AS cart_add_sessions,
+  ROUND(100 * COUNTIF(has_cart_add) / COUNT(*), 1) AS cart_add_pct
+FROM sessions
+GROUP BY week
+ORDER BY week
+"""
+    params = [bigquery.ArrayQueryParameter("automated_ids", "STRING", automated_ids)]
+    if start:
+        params.append(bigquery.ScalarQueryParameter("start_date", "DATE", start))
+    if end:
+        params.append(bigquery.ScalarQueryParameter("end_date", "DATE", end))
+    job_config = bigquery.QueryJobConfig(
+        maximum_bytes_billed=MAX_BYTES_BILLED, query_parameters=params,
+        labels={"app": "cooklist-insights-agent", "tool": "sessions-overview"},
+    )
+    sql_shown = f"-- params: start_date={start or 'none (all history)'}, end_date={end or 'today'}\n{sql}"
+    try:
+        rows = [dict(r) for r in bigquery.Client(project=PROJECT).query(sql, job_config=job_config).result()]
+    except Exception as exc:
+        return {"status": "ERROR", "error_details": str(exc), "sql": sql_shown}
+
+    total_sessions = sum(r["sessions"] for r in rows)
+    total_cart = sum(r["cart_add_sessions"] for r in rows)
+    return {
+        "status": "SUCCESS",
+        "date_range": {"start": str(start) if start else "all history", "end": str(end) if end else "today"},
+        "total_sessions": total_sessions,
+        "total_cart_add_sessions": total_cart,
+        "cart_add_pct": round(100 * total_cart / total_sessions, 1) if total_sessions else None,
+        "automated_accounts_excluded": len(automated_ids),
+        "automated_sessions_excluded_all_time": automated_sessions,
+        "weekly": [{"week": str(r["week"]), "sessions": r["sessions"], "cart_add_sessions": r["cart_add_sessions"],
+                    "cart_add_pct": r["cart_add_pct"]} for r in rows],
+        "sql": sql_shown,
+    }
+
+
+def thumbs_down_reasons(start_date: str = "", end_date: str = "") -> dict:
+    """Counts of thumbs-down reasons (detailed_feedback is a fixed pick-list, rule 7).
+
+    Use this for "what do people complain about" (Q4). No AI labeling.
+
+    Args:
+        start_date: First day, YYYY-MM-DD. Empty means the last 90 days.
+        end_date: Last day, YYYY-MM-DD. Empty means up to today.
+
+    Returns:
+        Counts and % per reason, plus the total negative feedback events.
+    """
+    try:
+        end = date.fromisoformat(end_date) if end_date else None
+        start = (
+            None
+            if start_date.strip().lower() == "all"
+            else date.fromisoformat(start_date) if start_date
+            else (end or date.today()) - timedelta(days=90)
+        )
+        automated_ids, automated_sessions = automated_accounts()
+    except ValueError:
+        return {"status": "ERROR", "error_details": "Dates must be YYYY-MM-DD (or start_date='all')."}
+    except Exception as exc:
+        return {"status": "ERROR", "error_details": f"Automated-account lookup failed: {exc}"}
+
+    ds = f"`{PROJECT}.{DATASET}`"
+    date_filter = ""
+    if start:
+        date_filter += "\n    AND feedback_timestamp >= TIMESTAMP(@start_date)"
+    if end:
+        date_filter += "\n    AND feedback_timestamp < TIMESTAMP(DATE_ADD(@end_date, INTERVAL 1 DAY))"
+    sql = f"""
+SELECT detailed_feedback AS reason, COUNT(*) AS n
+FROM {ds}.cooklist_feedback
+WHERE is_positive = FALSE AND user_id NOT IN UNNEST(@automated_ids){date_filter}
+GROUP BY reason
+ORDER BY n DESC
+"""
+    params = [bigquery.ArrayQueryParameter("automated_ids", "STRING", automated_ids)]
+    if start:
+        params.append(bigquery.ScalarQueryParameter("start_date", "DATE", start))
+    if end:
+        params.append(bigquery.ScalarQueryParameter("end_date", "DATE", end))
+    job_config = bigquery.QueryJobConfig(
+        maximum_bytes_billed=MAX_BYTES_BILLED, query_parameters=params,
+        labels={"app": "cooklist-insights-agent", "tool": "thumbs-down-reasons"},
+    )
+    sql_shown = f"-- params: start_date={start or 'none (all history)'}, end_date={end or 'today'}\n{sql}"
+    try:
+        rows = [dict(r) for r in bigquery.Client(project=PROJECT).query(sql, job_config=job_config).result()]
+    except Exception as exc:
+        return {"status": "ERROR", "error_details": str(exc), "sql": sql_shown}
+
+    total = sum(r["n"] for r in rows)
+    return {
+        "status": "SUCCESS",
+        "date_range": {"start": str(start) if start else "all history", "end": str(end) if end else "today"},
+        "total_negative_feedback": total,
+        "automated_accounts_excluded": len(automated_ids),
+        "reasons": [{"reason": r["reason"], "count": r["n"], "pct": round(100 * r["n"] / total, 1) if total else None}
+                    for r in rows],
+        "sql": sql_shown,
+    }
+
+
+def feedback_by_week(start_date: str = "", end_date: str = "") -> dict:
+    """Thumbs up/down events per week and the share that were thumbs-down. No AI labeling."""
+    try:
+        end = date.fromisoformat(end_date) if end_date else None
+        start = date.fromisoformat(start_date) if start_date else (end or date.today()) - timedelta(days=90)
+        automated_ids, _ = automated_accounts()
+    except ValueError:
+        return {"status": "ERROR", "error_details": "Dates must be YYYY-MM-DD."}
+    except Exception as exc:
+        return {"status": "ERROR", "error_details": f"Automated-account lookup failed: {exc}"}
+
+    ds = f"`{PROJECT}.{DATASET}`"
+    end_filter = "\n    AND feedback_timestamp < TIMESTAMP(DATE_ADD(@end_date, INTERVAL 1 DAY))" if end else ""
+    sql = f"""
+SELECT DATE_TRUNC(DATE(feedback_timestamp), WEEK(MONDAY)) AS week,
+  COUNT(*) AS ratings, COUNTIF(is_positive = FALSE) AS thumbs_down,
+  ROUND(100 * COUNTIF(is_positive = FALSE) / COUNT(*), 1) AS thumbs_down_pct
+FROM {ds}.cooklist_feedback
+WHERE user_id NOT IN UNNEST(@automated_ids)
+    AND feedback_timestamp >= TIMESTAMP(@start_date){end_filter}
+GROUP BY week
+ORDER BY week
+"""
+    params = [
+        bigquery.ArrayQueryParameter("automated_ids", "STRING", automated_ids),
+        bigquery.ScalarQueryParameter("start_date", "DATE", start),
+    ]
+    if end:
+        params.append(bigquery.ScalarQueryParameter("end_date", "DATE", end))
+    job_config = bigquery.QueryJobConfig(
+        maximum_bytes_billed=MAX_BYTES_BILLED, query_parameters=params,
+        labels={"app": "cooklist-insights-agent", "tool": "feedback-by-week"},
+    )
+    sql_shown = f"-- params: start_date={start}, end_date={end or 'today'}\n{sql}"
+    try:
+        rows = [dict(r) for r in bigquery.Client(project=PROJECT).query(sql, job_config=job_config).result()]
+    except Exception as exc:
+        return {"status": "ERROR", "error_details": str(exc), "sql": sql_shown}
+    return {
+        "status": "SUCCESS",
+        "date_range": {"start": str(start), "end": str(end) if end else "today"},
+        "weekly": [{"week": str(r["week"]), "ratings": r["ratings"], "thumbs_down": r["thumbs_down"],
+                    "thumbs_down_pct": r["thumbs_down_pct"]} for r in rows],
+        "sql": sql_shown,
+    }
+
+
+def returning_users_cohort(window_days: int = RETURN_WINDOW_DAYS, start_date: str = "", end_date: str = "") -> dict:
+    """Do users return? Cohorts by first-seen week, each with a full follow-up window.
+
+    Fixes the baseline's flaw of mixing a user who just started (no time to come
+    back yet) with one who started months ago (lots of time): only cohorts whose
+    full follow-up window has already elapsed are included, and each cohort's
+    week is reported next to its own return rate. "Returned" = at least one
+    more session within `window_days` of the user's first-ever session.
+
+    Args:
+        window_days: Follow-up window in days (default 30).
+        start_date: First cohort week to include, YYYY-MM-DD. Empty means the
+            earliest data (2026-08-17).
+        end_date: Last possible first-seen date to include, YYYY-MM-DD. Empty
+            means up to window_days ago (any later cohort has not had time to
+            finish its follow-up window yet).
+
+    Returns:
+        One row per cohort (first-seen) week: cohort size, returned count, %.
+        Plus an overall figure across all included cohorts.
+    """
+    try:
+        window_days = max(1, min(int(window_days), 180))
+        latest_eligible = date.today() - timedelta(days=window_days)
+        end = date.fromisoformat(end_date) if end_date else latest_eligible
+        if end > latest_eligible:
+            return {
+                "status": "ERROR",
+                "error_details": (
+                    f"end_date must be at least {window_days} days ago ({latest_eligible}) "
+                    "so every included cohort has had its full follow-up window."
+                ),
+            }
+        start = date.fromisoformat(start_date) if start_date else None  # None = earliest data
+        automated_ids, automated_sessions = automated_accounts()
+    except ValueError:
+        return {"status": "ERROR", "error_details": "Dates must be YYYY-MM-DD."}
+    except Exception as exc:
+        return {"status": "ERROR", "error_details": f"Automated-account lookup failed: {exc}"}
+
+    ds = f"`{PROJECT}.{DATASET}`"
+    start_filter = "\n    AND first_seen >= @start_date" if start else ""
+    sql = f"""
+WITH sessions AS (
+  SELECT DISTINCT session_id, user_id, DATE(timestamp) AS session_date
+  FROM {ds}.cooklist_events
+  WHERE user_id NOT IN UNNEST(@automated_ids)
+),
+user_first_seen AS (
+  SELECT user_id, MIN(session_date) AS first_seen
+  FROM sessions
+  GROUP BY user_id
+),
+cohort AS (
+  -- Only cohorts whose full follow-up window has already elapsed (fixes the
+  -- baseline bug of comparing a brand-new cohort to a months-old one).
+  SELECT user_id, first_seen, DATE_TRUNC(first_seen, WEEK(MONDAY)) AS cohort_week
+  FROM user_first_seen
+  WHERE first_seen <= @end_date{start_filter}
+),
+user_returns AS (
+  SELECT c.user_id, c.cohort_week,
+    EXISTS(
+      SELECT 1 FROM sessions AS s
+      WHERE s.user_id = c.user_id
+        AND s.session_date > c.first_seen
+        AND s.session_date <= DATE_ADD(c.first_seen, INTERVAL {window_days} DAY)
+    ) AS returned
+  FROM cohort AS c
+)
+SELECT cohort_week, COUNT(*) AS cohort_size, COUNTIF(returned) AS returned,
+  ROUND(100 * COUNTIF(returned) / COUNT(*), 1) AS pct_returned
+FROM user_returns
+GROUP BY cohort_week
+ORDER BY cohort_week
+"""
+    params = [
+        bigquery.ArrayQueryParameter("automated_ids", "STRING", automated_ids),
+        bigquery.ScalarQueryParameter("end_date", "DATE", end),
+    ]
+    if start:
+        params.append(bigquery.ScalarQueryParameter("start_date", "DATE", start))
+    job_config = bigquery.QueryJobConfig(
+        maximum_bytes_billed=MAX_BYTES_BILLED, query_parameters=params,
+        labels={"app": "cooklist-insights-agent", "tool": "returning-users-cohort"},
+    )
+    sql_shown = f"-- params: window_days={window_days}, start_date={start or 'earliest data'}, end_date={end}\n{sql}"
+    try:
+        rows = [dict(r) for r in bigquery.Client(project=PROJECT).query(sql, job_config=job_config).result()]
+    except Exception as exc:
+        return {"status": "ERROR", "error_details": str(exc), "sql": sql_shown}
+
+    total_cohort = sum(r["cohort_size"] for r in rows)
+    total_returned = sum(r["returned"] for r in rows)
+    return {
+        "status": "SUCCESS",
+        "definition": f"returned = at least one more session within {window_days} days of a user's first-ever session",
+        "cohorts_included": f"users first seen on or before {end} (so every cohort's {window_days}-day window has elapsed)",
+        "overall_cohort_size": total_cohort,
+        "overall_returned": total_returned,
+        "overall_pct_returned": round(100 * total_returned / total_cohort, 1) if total_cohort else None,
+        "automated_accounts_excluded": len(automated_ids),
+        "automated_sessions_excluded_all_time": automated_sessions,
+        "by_cohort_week": [
+            {"cohort_week": str(r["cohort_week"]), "cohort_size": r["cohort_size"],
+             "returned": r["returned"], "pct_returned": r["pct_returned"]}
+            for r in rows
+        ],
+        "sql": sql_shown,
+    }

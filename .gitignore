@@ -26,3 +26,9 @@ outputs/
 # OS / editor
 .DS_Store
 .vscode/
+
+# Dashboard results cache (aggregate counts only)
+.cache/
+
+# Check outputs computed from prod data
+checks/*_results.json
