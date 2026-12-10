@@ -1,0 +1,623 @@
+"""Generic classification tool driven by the taxonomy YAML files.
+
+The SQL lives here, not in the model's hands, so every run uses the same fixed
+category list, the same pinned model, and the same sampling. That is what makes
+week-over-week trends comparable. Adding a new taxonomy = add a YAML file and
+an entry in ACTIVE_VERSIONS (plus a unit in _base_sql if it labels something new).
+"""
+
+import os
+from datetime import date, timedelta
+from functools import lru_cache
+from pathlib import Path
+
+import yaml
+from google.cloud import bigquery
+
+# Defaults must match agent.py so the SQL guard and this tool point at the same data.
+PROJECT = os.environ.get("BQ_DATA_PROJECT", "kr-26843-apaasg-p")
+DATASET = os.environ.get("BQ_DATASET", "kr_apaasg_cooklist_analytics_prod")
+AUTOMATED_SESSION_THRESHOLD = 200
+# Default date window when no start_date is given; keeps scans small. Lists that read
+# Cooklist's replies get a shorter window because reply text is long (on prod, 90 days
+# of replies ~6.6 GB vs ~3 GB of user messages; the per-query cap is 10 GB).
+DEFAULT_WINDOW_DAYS = {"user_message": 90, "assistant_message": 30, "failed_request": 30}
+MAX_BYTES_BILLED = 10 * 1024**3  # same 10 GB cap as the BigQuery toolset
+TAXONOMY_DIR = Path(__file__).parent / "taxonomy"
+
+# Pin the version used for each taxonomy. Bump only after relabeling history.
+# Parked lists (constraint, meal_occasion) live in taxonomy/parked/. To bring one
+# back: move the file up a level and add it here and to UNITS ("user_message").
+ACTIVE_VERSIONS = {
+    "request_type": "v1",
+    "reply_outcome": "v1",
+    "cant_do_reason": "v1",
+    "user_sentiment": "v1",
+}
+# Defined in taxonomy/ but need more than a classifier call, so not runnable yet.
+NOT_BUILT_YET = {
+    "session_outcome": "is rule-based (cart adds, feedback, reply outcomes) and not built yet",
+}
+# Which unit each taxonomy labels.
+UNITS = {
+    "request_type": "user_message",
+    "reply_outcome": "assistant_message",
+    "cant_do_reason": "failed_request",
+    "user_sentiment": "user_message",
+}
+FAILURE_OUTCOMES = ("cannot_help", "redirected", "error_or_no_result")
+ALL_TIME_WEEK = "1970-01-01"  # placeholder week when by_week is off
+
+
+def load_taxonomy(name: str) -> dict:
+    version = ACTIVE_VERSIONS[name]
+    return yaml.safe_load((TAXONOMY_DIR / f"{name}_{version}.yaml").read_text())
+
+
+TAXONOMIES = {name: load_taxonomy(name) for name in ACTIVE_VERSIONS}
+
+
+@lru_cache(maxsize=4)
+def _automated_accounts(day: str) -> tuple[list[str], int]:
+    """User ids with 200+ sessions, plus their session count. Cached per day.
+
+    Run as its own small query (~0.2 GB) and passed into the main query as a
+    parameter. Doing it as a subquery on v_session_summary inside the main query
+    stops BigQuery from pruning partitions, so the text column gets read across
+    all history (several GB) even with a date window.
+    """
+    ds = f"`{PROJECT}.{DATASET}`"
+    sql = f"""
+SELECT user_id, COUNT(DISTINCT session_id) AS sessions
+FROM {ds}.v_session_summary
+GROUP BY user_id
+HAVING COUNT(DISTINCT session_id) >= {AUTOMATED_SESSION_THRESHOLD}"""
+    job_config = bigquery.QueryJobConfig(maximum_bytes_billed=MAX_BYTES_BILLED)
+    rows = list(bigquery.Client(project=PROJECT).query(sql, job_config=job_config).result())
+    return [r["user_id"] for r in rows], sum(r["sessions"] for r in rows)
+
+
+def automated_accounts() -> tuple[list[str], int]:
+    return _automated_accounts(date.today().isoformat())
+
+
+def hidden_labels(tax: dict) -> set[str]:
+    """Labels used for classification but never reported (report: false in the YAML)."""
+    return {c["name"] for c in tax["categories"] if c.get("report") is False}
+
+
+def reported_labels(tax: dict) -> list[str]:
+    return [c["name"] for c in tax["categories"] if c.get("report") is not False]
+
+
+HIDDEN_NOTE = (
+    "Some items carry an internal label that is never reported, so the reported "
+    "shares do not add up to 100%. Do not mention or estimate the remainder."
+)
+
+
+def taxonomy_summary() -> str:
+    """One line per runnable taxonomy, for the agent's instructions."""
+    lines = []
+    for name, tax in TAXONOMIES.items():
+        cats = ", ".join(reported_labels(tax))
+        lines.append(f"- {name} ({tax['version']}, labels {UNITS[name]}): {cats}")
+    for name, why in NOT_BUILT_YET.items():
+        lines.append(f"- {name}: defined but NOT runnable yet; it {why}.")
+    return "\n".join(lines)
+
+
+def _sql_str(value: str) -> str:
+    """Quote a Python string as a BigQuery string literal."""
+    return "'" + value.replace("\\", "\\\\").replace("'", "\\'") + "'"
+
+
+def _classify(input_sql: str, tax: dict) -> str:
+    # AI.CLASSIFY only accepts literals for categories, so render them into the SQL.
+    cats = ", ".join(
+        f"({_sql_str(c['name'])}, {_sql_str(c['description'])})" for c in tax["categories"]
+    )
+    return f"""AI.CLASSIFY(
+      {input_sql},
+      categories => [{cats}],
+      endpoint => {_sql_str(tax['endpoint'])},
+      output_mode => {_sql_str(tax['output_mode'])},
+      optimization_mode => 'MAXIMIZE_QUALITY'
+    )"""
+
+
+def _base_sql(unit: str) -> str:
+    """Rows to label: event_id, session_id, user_id, timestamp, input_text, reply_text."""
+    if unit in ("user_message", "assistant_message"):
+        event_type = "USER_MESSAGE" if unit == "user_message" else "ASSISTANT_MESSAGE"
+        return f"""
+base AS (
+  SELECT event_id, session_id, user_id, timestamp, text AS input_text,
+         CAST(NULL AS STRING) AS reply_text
+  FROM events WHERE event_type = '{event_type}'
+),"""
+    # failed_request: user message + the next assistant reply. TOOL_CALL and
+    # ADD_TO_CART are already filtered out of `events`, so LEAD skips them (rule 6).
+    return """
+ordered AS (
+  SELECT *,
+    LEAD(event_type) OVER w AS next_type,
+    LEAD(text) OVER w AS next_text
+  FROM events
+  WINDOW w AS (PARTITION BY session_id, user_id ORDER BY part_index)
+),
+base AS (
+  SELECT event_id, session_id, user_id, timestamp, text AS input_text, next_text AS reply_text
+  FROM ordered
+  WHERE event_type = 'USER_MESSAGE'
+    AND next_type = 'ASSISTANT_MESSAGE'
+    AND TRIM(IFNULL(next_text, '')) != ''
+),"""
+
+
+def build_sql(taxonomy: str, by_week: bool, has_start: bool = True, has_end: bool = False) -> str:
+    tax = TAXONOMIES[taxonomy]
+    unit = UNITS[taxonomy]
+    ds = f"`{PROJECT}.{DATASET}`"
+    # Filter on the raw `timestamp` column (the partition column) so BigQuery only
+    # reads the days in range. A date window is what keeps scans small: the message
+    # text column across all history is several GB.
+    date_filter = ""
+    if has_start:
+        date_filter += "\n    AND timestamp >= TIMESTAMP(@start_date)"
+    if has_end:
+        date_filter += "\n    AND timestamp < TIMESTAMP(DATE_ADD(@end_date, INTERVAL 1 DAY))"
+    week_expr = (
+        "DATE_TRUNC(DATE(timestamp), WEEK(MONDAY))" if by_week else f"DATE '{ALL_TIME_WEEK}'"
+    )
+
+    if unit == "failed_request":
+        # Stage 1: label the reply. Stage 2: label why, only where the reply failed.
+        reply_tax = TAXONOMIES["reply_outcome"]
+        failures = ", ".join(_sql_str(o) for o in FAILURE_OUTCOMES)
+        reason_input = "CONCAT('User request: ', input_text, '\\nCooklist reply: ', reply_text)"
+        labeled = f"""
+outcomes AS (
+  SELECT *, {_classify("reply_text", reply_tax)}[SAFE_OFFSET(0)] AS outcome
+  FROM sample
+),
+labeled AS (
+  SELECT event_id, session_id, user_id, week, {_classify(reason_input, tax)} AS labels
+  FROM outcomes
+  WHERE outcome IN ({failures})
+),"""
+    else:
+        labeled = f"""
+labeled AS (
+  SELECT event_id, session_id, user_id, week, {_classify("input_text", tax)} AS labels
+  FROM sample
+),"""
+
+    return f"""
+-- @automated_ids: accounts with {AUTOMATED_SESSION_THRESHOLD}+ sessions, looked up in a separate query.
+WITH events AS (
+  SELECT event_id, session_id, user_id, event_type, text, part_index, timestamp
+  FROM {ds}.cooklist_events
+  WHERE event_type IN ('USER_MESSAGE', 'ASSISTANT_MESSAGE')
+    AND user_id NOT IN UNNEST(@automated_ids){date_filter}
+),{_base_sql(unit)}
+stats AS (
+  SELECT
+    COUNTIF(TRIM(IFNULL(input_text, '')) != '') AS eligible,
+    COUNTIF(TRIM(IFNULL(input_text, '')) = '') AS empty_skipped,
+    ARRAY_LENGTH(@automated_ids) AS automated_accounts_excluded
+  FROM base
+),
+sample AS (
+  -- Repeatable pseudo-random sample, per week when by_week (rule 1: never a bare LIMIT).
+  SELECT *, {week_expr} AS week
+  FROM base
+  WHERE TRIM(IFNULL(input_text, '')) != ''
+  QUALIFY ROW_NUMBER() OVER (
+    {"PARTITION BY " + week_expr if by_week else ""} ORDER BY FARM_FINGERPRINT(event_id)
+  ) <= @sample_size
+),{labeled}
+-- IMPORTANT: BigQuery re-runs a WITH step every place it is referenced, and
+-- `labeled` calls Gemini. So `labeled` is referenced exactly ONCE (here), and
+-- everything downstream is a single chain. Referencing it twice doubles the
+-- model calls and can make totals and category counts disagree.
+exploded AS (
+  SELECT
+    l.week, l.event_id, l.session_id, l.user_id, label,
+    ROW_NUMBER() OVER (PARTITION BY l.event_id ORDER BY label) = 1 AS first_row,
+    (l.labels IS NULL OR ARRAY_LENGTH(l.labels) = 0) AS is_unlabeled
+  FROM labeled AS l
+  LEFT JOIN UNNEST(l.labels) AS label
+),
+agg AS (
+  SELECT
+    week,
+    label,
+    COUNT(DISTINCT event_id) AS messages,
+    COUNT(DISTINCT CONCAT(session_id, '|', user_id)) AS sessions,
+    ANY_VALUE(labeled_base) AS labeled_base,
+    ANY_VALUE(unlabeled) AS unlabeled
+  FROM (
+    SELECT *,
+      COUNTIF(first_row) OVER (PARTITION BY week) AS labeled_base,
+      COUNTIF(first_row AND is_unlabeled) OVER (PARTITION BY week) AS unlabeled
+    FROM exploded
+  )
+  GROUP BY week, label
+),
+sample_counts AS (SELECT week, COUNT(*) AS sampled FROM sample GROUP BY week)
+SELECT
+  sc.week,
+  a.label AS category,
+  IFNULL(a.messages, 0) AS messages,
+  IFNULL(a.sessions, 0) AS sessions,
+  sc.sampled,
+  IFNULL(a.labeled_base, 0) AS labeled_base,
+  IFNULL(a.unlabeled, 0) AS unlabeled,
+  st.eligible,
+  st.empty_skipped,
+  st.automated_accounts_excluded
+FROM sample_counts AS sc
+CROSS JOIN stats AS st
+LEFT JOIN agg AS a ON a.week = sc.week
+ORDER BY sc.week, messages DESC
+"""
+
+
+def classify_messages(
+    taxonomy: str,
+    sample_size: int = 2000,
+    start_date: str = "",
+    end_date: str = "",
+    by_week: bool = False,
+) -> dict:
+    """Label a repeatable random sample with one of the fixed, versioned category lists.
+
+    Use this for ANY categorization question. Never write your own categorization SQL.
+    Taxonomies:
+      - request_type: what users ask for (Q1, Q3, Q8).
+      - reply_outcome: what Cooklist's replies did (answered, cannot_help, redirected...) (Q5, Q6).
+      - cant_do_reason: why Cooklist couldn't help, for requests whose reply failed (Q5).
+      - user_sentiment: how users feel (satisfied, neutral, frustrated), per message (Q6).
+        For "what % of sessions show frustration", use session_signal_rates instead.
+
+    Args:
+        taxonomy: One of request_type, reply_outcome, cant_do_reason, user_sentiment.
+        sample_size: Items to label (100 to 5000). With by_week, this is PER WEEK (max 1000).
+        start_date: First day, YYYY-MM-DD. Empty means the default window before end_date
+            (or today): 90 days for request_type and user_sentiment, 30 days for
+            reply_outcome and cant_do_reason (reply text is long). Pass "all" for all
+            history only when the user asks, since it reads far more data.
+        end_date: Last day, YYYY-MM-DD. Empty means up to today.
+        by_week: True for a week-by-week breakdown with the same sample size each week.
+            Use a date range of 12 weeks or less, since every sampled item is one model call.
+
+    Returns:
+        Counts per category (and per week if by_week), plus taxonomy version, model,
+        sample sizes and exclusions. Percentages can add up to more than 100 for
+        multi-label taxonomies.
+    """
+    if taxonomy in NOT_BUILT_YET:
+        return {"status": "ERROR", "error_details": f"{taxonomy} {NOT_BUILT_YET[taxonomy]}."}
+    if taxonomy not in TAXONOMIES:
+        return {
+            "status": "ERROR",
+            "error_details": f"Unknown taxonomy {taxonomy!r}. Use one of {sorted(TAXONOMIES)}.",
+        }
+
+    cap = 1000 if by_week else 5000
+    sample_size = max(100, min(int(sample_size), cap))
+
+    # Resolve the date window (default depends on what the list reads).
+    window_days = DEFAULT_WINDOW_DAYS[UNITS[taxonomy]]
+    try:
+        end = date.fromisoformat(end_date) if end_date else None
+        if start_date.strip().lower() == "all":
+            start = None
+        elif start_date:
+            start = date.fromisoformat(start_date)
+        else:
+            start = (end or date.today()) - timedelta(days=window_days)
+    except ValueError:
+        return {
+            "status": "ERROR",
+            "error_details": "Dates must be YYYY-MM-DD (or start_date='all').",
+        }
+    default_window = not start_date
+
+    try:
+        automated_ids, automated_sessions = automated_accounts()
+    except Exception as exc:
+        return {"status": "ERROR", "error_details": f"Automated-account lookup failed: {exc}"}
+
+    params = [
+        bigquery.ScalarQueryParameter("sample_size", "INT64", sample_size),
+        bigquery.ArrayQueryParameter("automated_ids", "STRING", automated_ids),
+    ]
+    if start:
+        params.append(bigquery.ScalarQueryParameter("start_date", "DATE", start))
+    if end:
+        params.append(bigquery.ScalarQueryParameter("end_date", "DATE", end))
+    job_config = bigquery.QueryJobConfig(
+        maximum_bytes_billed=MAX_BYTES_BILLED,
+        query_parameters=params,
+        labels={"app": "cooklist-insights-agent", "taxonomy": taxonomy.replace("_", "-")},
+    )
+    sql = build_sql(taxonomy, by_week, has_start=start is not None, has_end=end is not None)
+    # Shown in the adk web event panel so the query can be inspected.
+    sql_shown = (
+        f"-- params: sample_size={sample_size}, start_date={start or 'none (all history)'}, "
+        f"end_date={end or 'today'}\n{sql}"
+    )
+    try:
+        rows = list(bigquery.Client(project=PROJECT).query(sql, job_config=job_config).result())
+    except Exception as exc:  # return the error so the agent can report it, not guess
+        return {"status": "ERROR", "error_details": str(exc), "sql": sql_shown}
+
+    if not rows:
+        return {
+            "status": "SUCCESS",
+            "note": "No messages matched the filters.",
+            "groups": [],
+            "sql": sql_shown,
+        }
+
+    tax = TAXONOMIES[taxonomy]
+    hidden = hidden_labels(tax)
+    is_reason = UNITS[taxonomy] == "failed_request"
+    groups: dict = {}
+    for r in rows:
+        week = str(r["week"])
+        g = groups.setdefault(
+            week,
+            {
+                "week": week if by_week else "all",
+                "sampled": r["sampled"],
+                "unlabeled": r["unlabeled"],
+                "categories": [],
+            },
+        )
+        if is_reason:
+            g["failed_replies"] = r["labeled_base"]
+        if r["category"] is None or r["category"] in hidden:  # nothing labeled, or never reported
+            continue
+        base = r["labeled_base"] if is_reason else r["sampled"]
+        g["categories"].append(
+            {
+                "category": r["category"],
+                "count": r["messages"],
+                "pct": round(100 * r["messages"] / base, 1) if base else None,
+                "sessions": r["sessions"],
+            }
+        )
+
+    first = rows[0]
+    return {
+        "status": "SUCCESS",
+        "taxonomy": taxonomy,
+        "taxonomy_version": tax["version"],
+        "taxonomy_status": tax["status"],
+        "model_endpoint": tax["endpoint"],
+        "unit": UNITS[taxonomy],
+        "multi_label": tax["output_mode"] == "multi",
+        "pct_base": "failed replies" if is_reason else "sampled items",
+        "date_range": {
+            "start": str(start) if start else "all history",
+            "end": str(end) if end else "today",
+            "note": f"default window (last {window_days} days)" if default_window else "as requested",
+        },
+        "sample_size_per_group": sample_size,
+        "eligible": first["eligible"],
+        "empty_skipped": first["empty_skipped"],
+        "automated_accounts_excluded": first["automated_accounts_excluded"],
+        "automated_sessions_excluded_all_time": automated_sessions,
+        **({"note": HIDDEN_NOTE} if hidden else {}),
+        "groups": list(groups.values()),
+        "sql": sql_shown,
+    }
+
+
+# ---------------------------------------------------------------------------
+# Session-level signal rates
+# ---------------------------------------------------------------------------
+SESSION_TAXONOMIES = ("user_sentiment", "request_type")  # lists that label user messages
+SESSION_SEGMENT_MIN = 50  # segments with fewer sampled sessions are flagged as noisy
+
+
+def build_session_sql(taxonomy: str, has_end: bool) -> str:
+    tax = TAXONOMIES[taxonomy]
+    names = [c["name"] for c in tax["categories"]]
+    ds = f"`{PROJECT}.{DATASET}`"
+
+    def window(alias: str = "") -> str:
+        w = f"{alias}timestamp >= TIMESTAMP(@start_date)"
+        if has_end:
+            w += f" AND {alias}timestamp < TIMESTAMP(DATE_ADD(@end_date, INTERVAL 1 DAY))"
+        return w
+
+    flags = ",\n    ".join(f"LOGICAL_OR({_sql_str(n)} IN UNNEST(l.labels)) AS has_{n}" for n in names)
+    counts = ",\n  ".join(f"COUNTIF(has_{n}) AS sessions_with_{n}" for n in names)
+    return f"""
+-- @automated_ids: accounts with {AUTOMATED_SESSION_THRESHOLD}+ sessions, looked up in a separate query.
+WITH session_facts AS (
+  SELECT session_id, user_id,
+    COUNTIF(event_type = 'USER_MESSAGE' AND TRIM(IFNULL(text, '')) != '') AS user_msgs,
+    LOGICAL_OR(event_type = 'ADD_TO_CART') AS has_cart_add
+  FROM {ds}.cooklist_events
+  WHERE event_type IN ('USER_MESSAGE', 'ADD_TO_CART')
+    AND user_id NOT IN UNNEST(@automated_ids)
+    AND {window()}
+  GROUP BY session_id, user_id
+  HAVING user_msgs > 0
+),
+sampled AS (
+  -- Repeatable pseudo-random sample of sessions (rule 1: never a bare LIMIT).
+  SELECT * FROM session_facts
+  WHERE TRUE
+  QUALIFY ROW_NUMBER() OVER (
+    ORDER BY FARM_FINGERPRINT(CONCAT(session_id, '|', user_id))
+  ) <= @sample_sessions
+),
+messages AS (
+  SELECT e.session_id, e.user_id, e.text
+  FROM {ds}.cooklist_events AS e
+  JOIN sampled AS s USING (session_id, user_id)
+  WHERE e.event_type = 'USER_MESSAGE'
+    AND TRIM(IFNULL(e.text, '')) != ''
+    AND {window("e.")}
+),
+-- Referenced exactly once: BigQuery re-runs a WITH step at every reference.
+labeled AS (
+  SELECT session_id, user_id, {_classify("text", tax)} AS labels
+  FROM messages
+),
+per_session AS (
+  -- A session counts for a label if at least one of its user messages has it.
+  SELECT
+    l.session_id, l.user_id,
+    ANY_VALUE(s.user_msgs) AS user_msgs,
+    ANY_VALUE(s.has_cart_add) AS has_cart_add,
+    COUNT(*) AS labeled_msgs,
+    COUNTIF(l.labels IS NULL OR ARRAY_LENGTH(l.labels) = 0) AS unlabeled_msgs,
+    {flags}
+  FROM labeled AS l
+  JOIN sampled AS s USING (session_id, user_id)
+  GROUP BY l.session_id, l.user_id
+)
+SELECT
+  seg.segment_type,
+  seg.segment,
+  COUNT(*) AS sessions,
+  SUM(labeled_msgs) AS messages,
+  SUM(unlabeled_msgs) AS unlabeled,
+  {counts}
+FROM per_session
+CROSS JOIN UNNEST([
+  STRUCT('all' AS segment_type, 'all sessions' AS segment, 0 AS ord),
+  STRUCT('cart_add', IF(has_cart_add, 'with cart add', 'no cart add'), IF(has_cart_add, 1, 2)),
+  STRUCT(
+    'length',
+    CASE WHEN user_msgs = 1 THEN '1 user message'
+         WHEN user_msgs <= 3 THEN '2-3 user messages'
+         ELSE '4+ user messages' END,
+    CASE WHEN user_msgs = 1 THEN 3 WHEN user_msgs <= 3 THEN 4 ELSE 5 END
+  )
+]) AS seg
+GROUP BY seg.segment_type, seg.segment, seg.ord
+ORDER BY seg.ord
+"""
+
+
+def session_signal_rates(
+    taxonomy: str = "user_sentiment",
+    sample_sessions: int = 500,
+    start_date: str = "",
+    end_date: str = "",
+) -> dict:
+    """Percent of sessions where a label was detected, overall and by session type.
+
+    Labels every non-empty user message in a repeatable random sample of sessions,
+    then reports, for each label, the % of sessions with AT LEAST ONE message of
+    that label. Use it for questions like "what % of sessions show frustration?"
+    or "do sessions with a cart add show less frustration?". Phrase results as
+    "a frustrated signal was detected in X% of sessions", never as "X% of
+    sessions were frustrated".
+
+    Session types reported: all sessions; with vs without a cart add; and
+    conversation length (1, 2-3, 4+ user messages).
+
+    Args:
+        taxonomy: user_sentiment (default) or request_type.
+        sample_sessions: Sessions to sample (100 to 1000). Each session costs one
+            model call per user message (about 2-5).
+        start_date: First day, YYYY-MM-DD. Empty means the last 90 days.
+        end_date: Last day, YYYY-MM-DD. Empty means up to today.
+
+    Returns:
+        Per session type: sessions, and for each label the sessions with it and %.
+    """
+    if taxonomy not in SESSION_TAXONOMIES:
+        return {
+            "status": "ERROR",
+            "error_details": f"session_signal_rates supports {list(SESSION_TAXONOMIES)}.",
+        }
+    sample_sessions = max(100, min(int(sample_sessions), 1000))
+    try:
+        end = date.fromisoformat(end_date) if end_date else None
+        start = (
+            date.fromisoformat(start_date)
+            if start_date
+            else (end or date.today()) - timedelta(days=DEFAULT_WINDOW_DAYS["user_message"])
+        )
+        automated_ids, automated_sessions = automated_accounts()
+    except ValueError:
+        return {"status": "ERROR", "error_details": "Dates must be YYYY-MM-DD."}
+    except Exception as exc:
+        return {"status": "ERROR", "error_details": f"Automated-account lookup failed: {exc}"}
+
+    params = [
+        bigquery.ScalarQueryParameter("sample_sessions", "INT64", sample_sessions),
+        bigquery.ScalarQueryParameter("start_date", "DATE", start),
+        bigquery.ArrayQueryParameter("automated_ids", "STRING", automated_ids),
+    ]
+    if end:
+        params.append(bigquery.ScalarQueryParameter("end_date", "DATE", end))
+    sql = build_session_sql(taxonomy, has_end=end is not None)
+    sql_shown = (
+        f"-- params: sample_sessions={sample_sessions}, start_date={start}, "
+        f"end_date={end or 'today'}\n{sql}"
+    )
+    job_config = bigquery.QueryJobConfig(
+        maximum_bytes_billed=MAX_BYTES_BILLED,
+        query_parameters=params,
+        labels={"app": "cooklist-insights-agent", "tool": "session-signal-rates"},
+    )
+    try:
+        rows = list(bigquery.Client(project=PROJECT).query(sql, job_config=job_config).result())
+    except Exception as exc:
+        return {"status": "ERROR", "error_details": str(exc), "sql": sql_shown}
+    if not rows:
+        return {"status": "SUCCESS", "note": "No sessions matched the filters.", "segments": [], "sql": sql_shown}
+
+    tax = TAXONOMIES[taxonomy]
+    names = reported_labels(tax)  # hidden labels (report: false) are never returned
+    segments = []
+    for r in rows:
+        n = r["sessions"]
+        segments.append(
+            {
+                "segment_type": r["segment_type"],
+                "segment": r["segment"],
+                "sessions": n,
+                "messages_labeled": r["messages"],
+                "unlabeled_messages": r["unlabeled"],
+                "small_segment": n < SESSION_SEGMENT_MIN,
+                "rates": [
+                    {
+                        "label": name,
+                        "sessions_with_label": r[f"sessions_with_{name}"],
+                        "pct_of_sessions": round(100 * r[f"sessions_with_{name}"] / n, 1) if n else None,
+                    }
+                    for name in names
+                ],
+            }
+        )
+    return {
+        "status": "SUCCESS",
+        "taxonomy": taxonomy,
+        "taxonomy_version": tax["version"],
+        "taxonomy_status": tax["status"],
+        "model_endpoint": tax["endpoint"],
+        "definition": "a session counts for a label if at least one of its user messages has that label",
+        "date_range": {
+            "start": str(start),
+            "end": str(end) if end else "today",
+            "note": "default window (last 90 days)" if not start_date else "as requested",
+        },
+        "sample_sessions": sample_sessions,
+        "automated_accounts_excluded": len(automated_ids),
+        "automated_sessions_excluded_all_time": automated_sessions,
+        "note": f"Segments with under {SESSION_SEGMENT_MIN} sessions are flagged small_segment; treat their rates as rough.",
+        "segments": segments,
+        "sql": sql_shown,
+    }

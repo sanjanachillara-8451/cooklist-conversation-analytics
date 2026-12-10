@@ -1,0 +1,50 @@
+# Session outcome taxonomy: how each conversation ended. One label per session.
+#
+# Applies to: a whole session, keyed by (session_id, user_id).
+# Method is RULES, not an LLM: it is computed from cart adds, feedback, and the
+# reply_outcome and request_type labels. Apply the rules in priority order; the first
+# that matches wins. Used for Q6 (giving up), Q7 (cart adds), and as a dashboard headline.
+#
+# For Q6, report a RANGE, not one number:
+#   strict = gave_up
+#   loose  = gave_up + redirected_out + answered_no_cart where the session ended right
+#            after the user's first question and the reply (one question, one answer)
+#
+# Same rules as every taxonomy here: never edit a frozen version, compare trends only
+# within the same version, and exclude the automated account(s).
+
+version: v1
+status: draft
+source: drafted from the Q6/Q7 criteria in PROJECT_CONTEXT.md; thresholds not yet validated
+applies_to: session (session_id, user_id)
+output_mode: single
+method: rules   # priority order below
+
+categories:
+  - name: cart_add
+    priority: 1
+    rule: The session has at least one ADD_TO_CART event (any cart type).
+
+  - name: no_real_request
+    priority: 2
+    rule: Every user message is empty or labeled only greeting_or_chitchat in request_type.
+
+  - name: redirected_out
+    priority: 3
+    rule: The last assistant reply is labeled redirected in reply_outcome.
+
+  - name: gave_up
+    priority: 4
+    rule: >
+      Any of: the last assistant reply is cannot_help or error_or_no_result; the session
+      has a thumbs-down (is_positive = false); or the user rephrased the same request
+      (two consecutive user messages with the same request_type and no cart add between)
+      and then left.
+
+  - name: answered_no_cart
+    priority: 5
+    rule: The last assistant reply is answered or partial_answer, with no cart add and no give-up signal.
+
+  - name: unclear
+    priority: 6
+    rule: None of the above, for example the session ends on a user message with no reply.

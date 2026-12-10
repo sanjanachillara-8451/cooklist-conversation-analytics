@@ -1,0 +1,44 @@
+# Meal occasion taxonomy: what meal or occasion the request is for.
+#
+# Applies to: USER_MESSAGE text, mostly recipe and meal requests.
+# Used for seasonal and occasion trends (for example a Thanksgiving spike).
+#
+# Same rules as every taxonomy here: never edit a frozen version, compare trends only
+# within the same version + endpoint, keep "other" small, never paste real customer text.
+
+version: v1
+status: draft
+source: drafted from domain knowledge; not yet validated on a sample
+applies_to: USER_MESSAGE
+output_mode: multi
+method: ai_classify
+endpoint: gemini-2.5-flash
+
+categories:
+  - name: breakfast
+    description: Breakfast or brunch.
+    examples: ["easy breakfast for kids"]
+
+  - name: lunch
+    description: Lunch, including packed or school lunches.
+    examples: ["work lunches I can prep"]
+
+  - name: dinner
+    description: Dinner or supper, including weeknight dinners.
+    examples: ["what's for dinner tonight"]
+
+  - name: snack_or_dessert
+    description: Snacks, appetizers, desserts, or baking treats.
+    examples: ["quick dessert ideas"]
+
+  - name: holiday_or_event
+    description: A specific holiday or event, such as Thanksgiving, Christmas, a birthday, a party, game day, or a cookout.
+    examples: ["Thanksgiving side dishes", "game day snacks"]
+
+  - name: seasonal
+    description: A season or weather without a specific event, such as fall, summer, cozy, or cold-weather food.
+    examples: ["cozy fall soups"]
+
+  - name: not_specified
+    description: No meal or occasion is mentioned.
+    examples: ["add eggs to my list"]

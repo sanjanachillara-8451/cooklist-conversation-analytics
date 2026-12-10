@@ -1,0 +1,53 @@
+# Assistant reply outcome taxonomy: what Cooklist's reply actually did.
+#
+# Applies to: ASSISTANT_MESSAGE text (the reply after the user message, which usually
+# comes AFTER a TOOL_CALL, so find the next ASSISTANT_MESSAGE by part_index).
+# Used for Q5 (cannot_help + redirected are the evidence) and Q6 (give-up signals).
+#
+# Same rules as every taxonomy here: never edit a frozen version, compare trends only
+# within the same version + endpoint, keep "other" small, never paste real customer text.
+
+version: v1
+status: draft
+source: drafted from domain knowledge; not yet validated on a sample of assistant replies
+applies_to: ASSISTANT_MESSAGE
+output_mode: single   # one outcome per reply
+method: ai_classify
+endpoint: gemini-2.5-flash
+
+categories:
+  - name: answered
+    description: The reply directly does what was asked, such as giving recipes, adding items, or providing the requested information.
+    examples: ["Here are 5 quick dinner ideas...", "I added milk and eggs to your cart."]
+
+  - name: partial_answer
+    description: The reply addresses only part of the request, or gives a generic substitute instead of what was asked.
+    examples: ["I couldn't find that brand, but here are similar items."]
+
+  - name: clarifying_question
+    description: The reply asks the user for more detail before answering, and gives no answer yet.
+    examples: ["How many people are you cooking for?"]
+
+  - name: cannot_help
+    description: The reply says it cannot do this, does not have access, or it is outside what it can do, and offers no other place to go.
+    examples: ["Sorry, I can't help with that."]
+
+  - name: redirected
+    description: The reply says it cannot do this here and sends the user somewhere else, such as the Kroger app or website, customer service, a phone number, the pharmacy, or a store.
+    examples: ["For refunds, please contact Kroger customer service at..."]
+
+  - name: error_or_no_result
+    description: The reply reports a technical problem or finds nothing, such as something went wrong, try again, or no results found.
+    examples: ["Something went wrong, please try again."]
+
+  - name: refusal_or_off_topic
+    description: The reply refuses for safety or policy reasons, or answers something unrelated to the request.
+    examples: ["I can only help with food and shopping questions."]
+
+  - name: greeting_or_closing
+    description: Pleasantries only, such as hello, you're welcome, or anything else I can help with, with no substantive content.
+    examples: ["You're welcome! Happy cooking."]
+
+  - name: other
+    description: A reply that does not fit any category above.
+    examples: []

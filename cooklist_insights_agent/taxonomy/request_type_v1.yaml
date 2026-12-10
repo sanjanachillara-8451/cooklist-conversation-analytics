@@ -1,0 +1,61 @@
+# Request-type taxonomy for Cooklist user messages.
+#
+# Used for Q1 (what people ask for), Q3 (week-to-week trends), Q8 (what leads to a cart add).
+#
+# Rules:
+# - Never edit a version once it is frozen. To change categories, copy to v2 and relabel history.
+# - Trends only compare labels produced under the same version + endpoint.
+# - Keep "other" small. If it grows past ~10% of messages, that is the signal for v2.
+# - Examples below are made up for documentation. Never paste real customer messages here.
+#
+# The `name` is what AI.CLASSIFY returns. The `description` is sent to the model, so it
+# decides the label. Change either and you have a new version.
+
+version: v1
+status: draft   # change to "frozen" once reviewed; after that, never edit
+source: drafted from the Q1 top-20 raw-message output (prod) plus domain knowledge; not yet validated on a sample
+applies_to: USER_MESSAGE
+output_mode: multi
+method: ai_classify
+endpoint: gemini-2.5-flash   # pinned so a silent model change doesn't look like a trend
+
+categories:
+  - name: add_items_or_list
+    description: User wants to add specific items to their cart or list, or shares a shopping list (typed, pasted, or uploaded as a photo).
+    examples: ["add milk, eggs and bread", "here's my grocery list for the week"]
+
+  - name: recipe_or_meal_ideas
+    description: User asks for recipe suggestions, meal ideas, or meal planning, including by diet, budget, season, or cooking method.
+    examples: ["quick dinner ideas for tonight", "high protein lunches under $5"]
+
+  - name: shop_a_recipe
+    description: User has a specific recipe (a link or a named dish) and wants its ingredients or wants to buy them.
+    examples: ["get me the ingredients for this lasagna recipe", "shop this recipe link"]
+
+  - name: deals_and_rewards
+    description: User asks about coupons, sales, the weekly ad, discounts, or loyalty rewards such as fuel points.
+    examples: ["any coupons for cereal?", "how many fuel points do I have"]
+
+  - name: product_lookup
+    description: User asks about a specific product, such as scanning a barcode, finding an item, comparing products, price, nutrition, or substitutes.
+    examples: ["is this gluten free", "what can I use instead of buttermilk"]
+
+  - name: cart_and_orders
+    description: User asks about their current cart, past purchases, or an order (review, change, status).
+    examples: ["what's in my cart", "show what I bought last time"]
+
+  - name: customer_service
+    description: User needs account or service help, such as refunds, complaints, delivery or pickup problems, or contacting support.
+    examples: ["I want a refund for a missing item", "talk to a person"]
+
+  - name: pharmacy_and_health
+    description: User asks about pharmacy services, prescriptions, vaccines, or health products.
+    examples: ["refill my prescription", "when can I get a flu shot"]
+
+  - name: greeting_or_chitchat
+    description: Greetings, thanks, or small talk with no actual request.
+    examples: ["hi", "thanks!"]
+
+  - name: other
+    description: A request that does not fit any category above.
+    examples: []

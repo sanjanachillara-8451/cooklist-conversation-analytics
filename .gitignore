@@ -1,0 +1,28 @@
+# Secrets and local settings: never commit
+.env
+*.env
+!.env.example
+.claude/settings.local.json
+
+# Python
+.venv/
+__pycache__/
+*.pyc
+
+# ADK local session data
+.adk/
+
+# Data files and outputs: may contain customer message text (repo rule).
+# Includes the baseline Excel file; share that outside git.
+*.csv
+*.xlsx
+*.xls
+*.parquet
+outputs/
+
+# Notebooks: commit only with outputs cleared (repo rule)
+.ipynb_checkpoints/
+
+# OS / editor
+.DS_Store
+.vscode/

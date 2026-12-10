@@ -1,0 +1,52 @@
+# User sentiment taxonomy: how the user feels in this message.
+#
+# Applies to: USER_MESSAGE text. One label per message.
+# Fills the gap left by v_session_summary.sentiment, which only exists for the few
+# sessions with thumbs up/down. Feeds Q6 (giving up) via frustrated.
+#
+# Validate against thumbs up/down before trusting it:
+#   .venv/bin/python checks/sentiment_vs_feedback.py
+# Thumbs-down sessions should contain clearly more frustrated messages.
+#
+# Same rules as every taxonomy here: never edit a frozen version, compare trends only
+# within the same version + endpoint, never paste real customer text.
+
+version: v1
+status: draft
+source: drafted from domain knowledge; validate with checks/sentiment_vs_feedback.py
+# Validation 2026-12-10 (prod, 300 thumbs-up + 300 thumbs-down, feedback since 2026-09-11):
+#   frustrated: 2.1x more messages in thumbs-down sessions; 5.3x more as the reply
+#               right after a thumbs-down (17.0% vs 3.2%)  -> PASSES
+#   satisfied:  in 11.7% of thumbs-up sessions vs 0.7% of thumbs-down -> PASSES (rare label)
+#   confused:   1.4x at message level, flat at session level -> does NOT track
+#               dissatisfaction, so it is never reported (report: false). Removing it
+#               entirely was tried and made frustrated noisier (2.1x -> 1.8x, 5.3x -> 3.7x),
+#               so it stays as an unreported bucket.
+#
+# Report sessions as "a frustrated signal was detected in X% of sessions" (at least one
+# frustrated message), never "X% of sessions were frustrated". See session_signal_rates.
+applies_to: USER_MESSAGE
+output_mode: single
+method: ai_classify
+endpoint: gemini-2.5-flash
+
+categories:
+  - name: satisfied
+    description: The user expresses approval, thanks, or that the answer helped, such as great, perfect, thanks that works, or love it.
+    examples: ["perfect, thank you!", "that's exactly what I needed"]
+
+  - name: neutral
+    description: A plain request or statement with no clear emotion. Most shopping and recipe requests belong here.
+    examples: ["add eggs and milk", "dinner ideas for tonight"]
+
+  # Classified but never reported (report: false). It exists so ambiguous
+  # clarification questions have somewhere to go; without it they drift into
+  # `frustrated` and blur it (validation: frustrated lift fell 5.3x -> 3.7x).
+  - name: confused
+    report: false
+    description: The user does not understand the reply or what Cooklist can do, or asks for clarification, such as what do you mean, I don't understand, or how do I.
+    examples: ["what do you mean?", "where did my list go"]
+
+  - name: frustrated
+    description: The user is annoyed or dissatisfied with Cooklist, such as saying the answer is wrong or unhelpful, repeating a request, complaining, or giving up.
+    examples: ["that's not what I asked", "this isn't helpful", "never mind"]
