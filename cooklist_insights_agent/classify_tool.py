@@ -3,7 +3,7 @@
 The SQL lives here, not in the model's hands, so every run uses the same fixed
 category list, the same pinned model, and the same sampling. That is what makes
 week-over-week trends comparable. Adding a new taxonomy = add a YAML file and
-an entry in ACTIVE_VERSIONS (plus a unit in _base_sql if it labels something new).
+its name to ACTIVE_TAXONOMIES (plus a unit in _base_sql if it labels something new).
 """
 
 import os
@@ -23,17 +23,11 @@ AUTOMATED_SESSION_THRESHOLD = 200
 # of replies ~6.6 GB vs ~3 GB of user messages; the per-query cap is 10 GB).
 DEFAULT_WINDOW_DAYS = {"user_message": 90, "assistant_message": 30, "failed_request": 30}
 MAX_BYTES_BILLED = 10 * 1024**3  # same 10 GB cap as the BigQuery toolset
-TAXONOMY_DIR = Path(__file__).parent / "taxonomy"
+TAXONOMY_DIR = Path(__file__).resolve().parent.parent / "taxonomy"
 
-# Pin the version used for each taxonomy. Bump only after relabeling history.
-# Parked lists (constraint, meal_occasion) live in taxonomy/parked/. To bring one
-# back: move the file up a level and add it here and to UNITS ("user_message").
-ACTIVE_VERSIONS = {
-    "request_type": "v1",
-    "reply_outcome": "v1",
-    "cant_do_reason": "v1",
-    "user_sentiment": "v1",
-}
+# Taxonomies in use. Changing a label or description means relabeling history.
+# To add a list: add its YAML file to taxonomy/, then add its name here and to UNITS.
+ACTIVE_TAXONOMIES = ("request_type", "reply_outcome", "cant_do_reason", "user_sentiment")
 # Defined in taxonomy/ but need more than a classifier call, so not runnable yet.
 NOT_BUILT_YET = {
     "session_outcome": "is rule-based (cart adds, feedback, reply outcomes) and not built yet",
@@ -45,16 +39,15 @@ UNITS = {
     "cant_do_reason": "failed_request",
     "user_sentiment": "user_message",
 }
-FAILURE_OUTCOMES = ("cannot_help", "redirected", "error_or_no_result")
+FAILURE_OUTCOMES = ("cannot_help_or_redirected", "error_or_no_result")
 ALL_TIME_WEEK = "1970-01-01"  # placeholder week when by_week is off
 
 
 def load_taxonomy(name: str) -> dict:
-    version = ACTIVE_VERSIONS[name]
-    return yaml.safe_load((TAXONOMY_DIR / f"{name}_{version}.yaml").read_text())
+    return yaml.safe_load((TAXONOMY_DIR / f"{name}.yaml").read_text())
 
 
-TAXONOMIES = {name: load_taxonomy(name) for name in ACTIVE_VERSIONS}
+TAXONOMIES = {name: load_taxonomy(name) for name in ACTIVE_TAXONOMIES}
 
 
 @lru_cache(maxsize=4)
@@ -101,7 +94,7 @@ def taxonomy_summary() -> str:
     lines = []
     for name, tax in TAXONOMIES.items():
         cats = ", ".join(reported_labels(tax))
-        lines.append(f"- {name} ({tax['version']}, labels {UNITS[name]}): {cats}")
+        lines.append(f"- {name} (labels {UNITS[name]}): {cats}")
     for name, why in NOT_BUILT_YET.items():
         lines.append(f"- {name}: defined but NOT runnable yet; it {why}.")
     return "\n".join(lines)
@@ -276,7 +269,7 @@ def classify_messages(
     Use this for ANY categorization question. Never write your own categorization SQL.
     Taxonomies:
       - request_type: what users ask for (Q1, Q3, Q8).
-      - reply_outcome: what Cooklist's replies did (answered, cannot_help, redirected...) (Q5, Q6).
+      - reply_outcome: what Cooklist's replies did (answered, cannot_help_or_redirected...) (Q5, Q6).
       - cant_do_reason: why Cooklist couldn't help, for requests whose reply failed (Q5).
       - user_sentiment: how users feel (satisfied, neutral, frustrated), per message (Q6).
         For "what % of sessions show frustration", use session_signal_rates instead.
@@ -395,8 +388,6 @@ def classify_messages(
     return {
         "status": "SUCCESS",
         "taxonomy": taxonomy,
-        "taxonomy_version": tax["version"],
-        "taxonomy_status": tax["status"],
         "model_endpoint": tax["endpoint"],
         "unit": UNITS[taxonomy],
         "multi_label": tax["output_mode"] == "multi",
@@ -605,8 +596,6 @@ def session_signal_rates(
     return {
         "status": "SUCCESS",
         "taxonomy": taxonomy,
-        "taxonomy_version": tax["version"],
-        "taxonomy_status": tax["status"],
         "model_endpoint": tax["endpoint"],
         "definition": "a session counts for a label if at least one of its user messages has that label",
         "date_range": {
@@ -619,6 +608,223 @@ def session_signal_rates(
         "automated_sessions_excluded_all_time": automated_sessions,
         "note": f"Segments with under {SESSION_SEGMENT_MIN} sessions are flagged small_segment; treat their rates as rough.",
         "segments": segments,
+        "sql": sql_shown,
+    }
+
+
+def build_frustrated_sql(has_end: bool) -> str:
+    req = TAXONOMIES["request_type"]
+    sent = TAXONOMIES["user_sentiment"]
+    names = [c["name"] for c in req["categories"]]
+    ds = f"`{PROJECT}.{DATASET}`"
+
+    def window(alias: str = "") -> str:
+        w = f"{alias}timestamp >= TIMESTAMP(@start_date)"
+        if has_end:
+            w += f" AND {alias}timestamp < TIMESTAMP(DATE_ADD(@end_date, INTERVAL 1 DAY))"
+        return w
+
+    fb_end = "\n    AND feedback_timestamp < TIMESTAMP(DATE_ADD(@end_date, INTERVAL 1 DAY))" if has_end else ""
+    flags = ",\n    ".join(f"LOGICAL_OR({_sql_str(n)} IN UNNEST(l.req_labels)) AS has_{n}" for n in names)
+    counts = ",\n  ".join(f"COUNTIF(has_{n}) AS sessions_with_{n}" for n in names)
+    return f"""
+-- @automated_ids: accounts with {AUTOMATED_SESSION_THRESHOLD}+ sessions, looked up in a separate query.
+WITH session_facts AS (
+  SELECT session_id, user_id,
+    COUNTIF(event_type = 'USER_MESSAGE' AND TRIM(IFNULL(text, '')) != '') AS user_msgs,
+    LOGICAL_OR(event_type = 'ADD_TO_CART') AS has_cart_add
+  FROM {ds}.cooklist_events
+  WHERE event_type IN ('USER_MESSAGE', 'ADD_TO_CART')
+    AND user_id NOT IN UNNEST(@automated_ids)
+    AND {window()}
+  GROUP BY session_id, user_id
+  HAVING user_msgs > 0
+),
+sampled AS (
+  -- Same repeatable sample as session_signal_rates, so the numbers line up with it.
+  SELECT * FROM session_facts
+  WHERE TRUE
+  QUALIFY ROW_NUMBER() OVER (
+    ORDER BY FARM_FINGERPRINT(CONCAT(session_id, '|', user_id))
+  ) <= @sample_sessions
+),
+messages AS (
+  SELECT e.session_id, e.user_id, e.text
+  FROM {ds}.cooklist_events AS e
+  JOIN sampled AS s USING (session_id, user_id)
+  WHERE e.event_type = 'USER_MESSAGE'
+    AND TRIM(IFNULL(e.text, '')) != ''
+    AND {window("e.")}
+),
+-- Referenced exactly once: BigQuery re-runs a WITH step at every reference.
+labeled AS (
+  SELECT session_id, user_id,
+    {_classify("text", sent)} AS sent_labels,
+    {_classify("text", req)} AS req_labels
+  FROM messages
+),
+ratings AS (
+  SELECT session_id, user_id, LOGICAL_OR(is_positive = FALSE) AS has_thumbs_down
+  FROM {ds}.cooklist_feedback
+  WHERE user_id NOT IN UNNEST(@automated_ids)
+    AND feedback_timestamp >= TIMESTAMP(@start_date){fb_end}
+  GROUP BY session_id, user_id
+),
+per_session AS (
+  SELECT
+    l.session_id, l.user_id,
+    ANY_VALUE(s.user_msgs) AS user_msgs,
+    ANY_VALUE(s.has_cart_add) AS has_cart_add,
+    ANY_VALUE(r.session_id IS NOT NULL) AS was_rated,
+    ANY_VALUE(IFNULL(r.has_thumbs_down, FALSE)) AS has_thumbs_down,
+    LOGICAL_OR('frustrated' IN UNNEST(l.sent_labels)) AS is_frustrated,
+    {flags}
+  FROM labeled AS l
+  JOIN sampled AS s USING (session_id, user_id)
+  LEFT JOIN ratings AS r USING (session_id, user_id)
+  GROUP BY l.session_id, l.user_id
+)
+SELECT
+  is_frustrated,
+  COUNT(*) AS sessions,
+  SUM(user_msgs) AS user_msgs,
+  COUNTIF(has_cart_add) AS cart_add_sessions,
+  COUNTIF(was_rated) AS rated_sessions,
+  COUNTIF(has_thumbs_down) AS thumbs_down_sessions,
+  {counts}
+FROM per_session
+GROUP BY is_frustrated
+"""
+
+
+def frustrated_sessions_breakdown(
+    sample_sessions: int = 300,
+    start_date: str = "",
+    end_date: str = "",
+) -> dict:
+    """Analyze the sessions where a frustrated signal was detected, versus the rest.
+
+    Use this for follow-ups like "what were frustrated sessions about?", "what do
+    frustrated sessions have in common?" or "analyze the frustrated sessions".
+    It labels every non-empty user message in a repeatable random sample of
+    sessions (the same sample session_signal_rates uses), marks a session as
+    frustrated if at least one message has the frustrated signal, then compares
+    frustrated sessions with all other sessions: the request types they contain,
+    conversation length, cart-add rate and thumbs-down rate.
+
+    Phrase results as "a frustrated signal was detected in these sessions", never
+    "these users were frustrated". It returns aggregates only: no message text and
+    no session or user IDs, so it cannot show example conversations.
+
+    Args:
+        sample_sessions: Sessions to sample (100 to 1000). Costs about 2 model calls
+            per user message, roughly 4 to 8 calls per session. Use 1000 when the
+            frustrated group is small (under 50 sessions).
+        start_date: First day, YYYY-MM-DD. Empty means the last 90 days.
+        end_date: Last day, YYYY-MM-DD. Empty means up to today.
+
+    Returns:
+        Counts and shares for the frustrated and other groups, and per request
+        type the % of each group's sessions that contained it.
+    """
+    sample_sessions = max(100, min(int(sample_sessions), 1000))
+    try:
+        end = date.fromisoformat(end_date) if end_date else None
+        start = (
+            date.fromisoformat(start_date)
+            if start_date
+            else (end or date.today()) - timedelta(days=DEFAULT_WINDOW_DAYS["user_message"])
+        )
+        automated_ids, automated_sessions = automated_accounts()
+    except ValueError:
+        return {"status": "ERROR", "error_details": "Dates must be YYYY-MM-DD."}
+    except Exception as exc:
+        return {"status": "ERROR", "error_details": f"Automated-account lookup failed: {exc}"}
+
+    params = [
+        bigquery.ScalarQueryParameter("sample_sessions", "INT64", sample_sessions),
+        bigquery.ScalarQueryParameter("start_date", "DATE", start),
+        bigquery.ArrayQueryParameter("automated_ids", "STRING", automated_ids),
+    ]
+    if end:
+        params.append(bigquery.ScalarQueryParameter("end_date", "DATE", end))
+    sql = build_frustrated_sql(has_end=end is not None)
+    sql_shown = (
+        f"-- params: sample_sessions={sample_sessions}, start_date={start}, "
+        f"end_date={end or 'today'}\n{sql}"
+    )
+    job_config = bigquery.QueryJobConfig(
+        maximum_bytes_billed=MAX_BYTES_BILLED,
+        query_parameters=params,
+        labels={"app": "cooklist-insights-agent", "tool": "frustrated-sessions-breakdown"},
+    )
+    try:
+        rows = list(bigquery.Client(project=PROJECT).query(sql, job_config=job_config).result())
+    except Exception as exc:
+        return {"status": "ERROR", "error_details": str(exc), "sql": sql_shown}
+
+    by = {bool(r["is_frustrated"]): r for r in rows}
+    frustrated, other = by.get(True), by.get(False)
+    n_f = frustrated["sessions"] if frustrated else 0
+    n_o = other["sessions"] if other else 0
+
+    def profile(r) -> dict:
+        n = r["sessions"] if r else 0
+        if not n:
+            return {"sessions": 0}
+        return {
+            "sessions": n,
+            "avg_user_messages": round(r["user_msgs"] / n, 1),
+            "pct_with_cart_add": round(100 * r["cart_add_sessions"] / n, 1),
+            "rated_sessions": r["rated_sessions"],
+            "thumbs_down_sessions": r["thumbs_down_sessions"],
+            "pct_with_thumbs_down": round(100 * r["thumbs_down_sessions"] / n, 1),
+        }
+
+    req = TAXONOMIES["request_type"]
+    request_types = []
+    for name in reported_labels(req):
+        with_f = frustrated[f"sessions_with_{name}"] if frustrated else 0
+        with_o = other[f"sessions_with_{name}"] if other else 0
+        f_pct = round(100 * with_f / n_f, 1) if n_f else None
+        o_pct = round(100 * with_o / n_o, 1) if n_o else None
+        request_types.append(
+            {
+                "category": name,
+                "frustrated_sessions_with": with_f,
+                "pct_of_frustrated_sessions": f_pct,
+                "pct_of_other_sessions": o_pct,
+                "difference_pts": round(f_pct - o_pct, 1) if f_pct is not None and o_pct is not None else None,
+            }
+        )
+    request_types.sort(key=lambda x: -(x["pct_of_frustrated_sessions"] or 0))
+    over = sorted(
+        (x for x in request_types if x["difference_pts"] is not None and x["frustrated_sessions_with"] >= 5),
+        key=lambda x: -x["difference_pts"],
+    )[:3]
+
+    total = n_f + n_o
+    return {
+        "status": "SUCCESS",
+        "definition": "a session is 'frustrated' if at least one user message has the frustrated signal",
+        "date_range": {"start": str(start), "end": str(end) if end else "today"},
+        "sample_sessions": sample_sessions,
+        "sessions_analyzed": total,
+        "frustrated_sessions": n_f,
+        "pct_frustrated": round(100 * n_f / total, 1) if total else None,
+        "small_sample": n_f < SESSION_SEGMENT_MIN,
+        "profile": {"frustrated": profile(frustrated), "other": profile(other)},
+        "request_types": request_types,
+        "most_over_represented": [x["category"] for x in over],
+        "automated_accounts_excluded": len(automated_ids),
+        "automated_sessions_excluded_all_time": automated_sessions,
+        "note": (
+            f"Under {SESSION_SEGMENT_MIN} frustrated sessions in the sample: treat differences as rough "
+            "and rerun with a larger sample_sessions. "
+            "No message text or IDs are returned."
+            if n_f < SESSION_SEGMENT_MIN
+            else "No message text or IDs are returned."
+        ),
         "sql": sql_shown,
     }
 

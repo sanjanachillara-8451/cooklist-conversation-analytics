@@ -211,7 +211,7 @@ def main():
             print(f"Test {name}: scans {run(client, sql, params, True) / 1e9:.2f} GB")
         return
 
-    print(f"\nuser_sentiment {TAX['version']} ({TAX['status']}) vs feedback")
+    print("\nuser_sentiment vs feedback")
     print(f"{PROJECT}.{DATASET}, feedback since {start}, up to {args.per_group} per group, "
           f"{len(ids)} automated account(s) excluded.")
 

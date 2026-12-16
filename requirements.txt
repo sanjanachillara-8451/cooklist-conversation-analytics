@@ -1,0 +1,9 @@
+google-adk==2.15.1
+google-cloud-bigquery==3.47.1
+pandas==3.1.2
+PyYAML==6.0.4
+python-dotenv==1.2.4
+streamlit==1.68.0
+altair==6.4.0
+# Only for checks/build_charts.py
+matplotlib==3.11.2
