@@ -1,22 +1,7 @@
-# Can't-do reason taxonomy: WHY Cooklist couldn't help.
-#
-# Applies to: a USER_MESSAGE whose next ASSISTANT_MESSAGE (by part_index, skipping
-# TOOL_CALLs) is labeled cannot_help, redirected, or error_or_no_result in
-# reply_outcome. Classify the user request and the reply together.
-# Used for Q5 ("what do people ask for that Cooklist can't do?").
-#
-# Note: failed product matches and out-of-stock are NOT in the data as fields. They
-# only show up here if the reply text says so.
-#
-# Same rules as every taxonomy here: never edit a frozen version, compare trends only
-# within the same version + endpoint, keep "other" small, never paste real customer text.
+# Can't-do reason: why a failed request failed, labeled from the request and its reply together.
+# Changing a name or description changes how history is labeled; relabel past data if you do.
 
-version: v1
-status: draft
-source: drafted from domain knowledge and the Q1 top-20 output; not yet validated on a sample
-applies_to: USER_MESSAGE + next ASSISTANT_MESSAGE (only where reply_outcome is cannot_help, redirected, error_or_no_result)
 output_mode: single
-method: ai_classify
 endpoint: gemini-2.5-flash
 
 categories:
@@ -41,13 +26,9 @@ categories:
     examples: ["shop this recipe link", "scan this barcode"]
 
   - name: unsupported_feature
-    description: Asks for a feature Cooklist does not offer, such as reminders, saving lists for later, scheduling, or sharing.
+    description: Asks for a feature Cooklist does not offer, such as reminders, saving or viewing saved lists, cart history, scheduling, sharing, exports, checking inventory or aisles at another store, or looking up delivery coverage for an address.
     examples: ["remind me to buy milk tomorrow"]
 
-  - name: unclear_request
-    description: Cooklist did not understand what the user wanted.
-    examples: ["the thing from before"]
-
   - name: other
-    description: A reason that does not fit any category above.
+    description: A reason that does not fit any category above, including requests Cooklist did not understand, requests for customer-support contact details, and complaints about an in-store service. Requests Cooklist declined by policy or as off-topic are labeled refusal_or_off_topic in reply_outcome and normally do not reach this taxonomy.
     examples: []

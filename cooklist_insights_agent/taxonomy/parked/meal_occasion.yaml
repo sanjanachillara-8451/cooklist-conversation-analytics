@@ -1,17 +1,7 @@
-# Meal occasion taxonomy: what meal or occasion the request is for.
-#
-# Applies to: USER_MESSAGE text, mostly recipe and meal requests.
-# Used for seasonal and occasion trends (for example a Thanksgiving spike).
-#
-# Same rules as every taxonomy here: never edit a frozen version, compare trends only
-# within the same version + endpoint, keep "other" small, never paste real customer text.
+# Meal occasion of a request. Parked, not in use.
+# Changing a name or description changes how history is labeled; relabel past data if you do.
 
-version: v1
-status: draft
-source: drafted from domain knowledge; not yet validated on a sample
-applies_to: USER_MESSAGE
 output_mode: multi
-method: ai_classify
 endpoint: gemini-2.5-flash
 
 categories:

@@ -1,0 +1,42 @@
+# Request types: what a user message asks for. A message can have several.
+# Changing a name or description changes how history is labeled; relabel past data if you do.
+
+output_mode: multi
+endpoint: gemini-2.5-flash
+
+categories:
+  - name: add_items_or_list
+    description: User wants to add specific items to their cart or list, or shares a shopping list (typed, pasted, or uploaded as a photo).
+    examples: ["add milk, eggs and bread", "here's my grocery list for the week"]
+
+  - name: recipe_or_meal_ideas
+    description: User asks for recipe suggestions, meal ideas, or meal planning, including by diet, budget, season, or cooking method. Also when the user has a specific recipe (a link or a named dish) and wants its ingredients or wants to buy them.
+    examples: ["quick dinner ideas for tonight", "high protein lunches under $5", "get me the ingredients for this lasagna recipe", "shop this recipe link"]
+
+  - name: deals_and_rewards
+    description: User asks about coupons, sales, the weekly ad, discounts, or loyalty rewards such as fuel points.
+    examples: ["any coupons for cereal?", "how many fuel points do I have"]
+
+  - name: product_lookup
+    description: User asks about a specific product, such as scanning a barcode, finding an item, comparing products, price, nutrition, or substitutes.
+    examples: ["is this gluten free", "what can I use instead of buttermilk"]
+
+  - name: cart_and_orders
+    description: User asks about their current cart, past purchases, or an order (review, change, status), or wants to check out.
+    examples: ["what's in my cart", "show what I bought last time"]
+
+  - name: customer_service
+    description: User needs account or service help, such as refunds, complaints, delivery or pickup problems, contacting support, or asking for a human agent.
+    examples: ["I want a refund for a missing item", "talk to a person"]
+
+  - name: pharmacy_and_health
+    description: User asks about pharmacy services, prescriptions, vaccines, or health products.
+    examples: ["refill my prescription", "when can I get a flu shot"]
+
+  - name: greeting_or_chitchat
+    description: Greetings, thanks, or small talk with no actual request. A bare yes, no, ok or a single character that only answers Cooklist's question is not chitchat; use other.
+    examples: ["hi", "thanks!"]
+
+  - name: other
+    description: A request that does not fit any category above.
+    examples: []

@@ -1,0 +1,34 @@
+# Reply outcome: what Cooklist's reply did. One label per reply.
+# Changing a name or description changes how history is labeled; relabel past data if you do.
+
+output_mode: single
+endpoint: gemini-2.5-flash
+
+categories:
+  - name: answered
+    description: The reply directly does what was asked, such as giving recipes, adding items, or providing the requested information. This includes showing the closest matches or substitutes when the exact item was not available, and showing options and asking which one the user wants.
+    examples: ["Here are 5 quick dinner ideas...", "I added milk and eggs to your cart.", "I couldn't find that brand, but here are similar items."]
+
+  - name: clarifying_question
+    description: The reply asks the user for more detail before answering, and gives no answer yet. This includes asking the user to paste a list, send a link, or upload a photo.
+    examples: ["How many people are you cooking for?"]
+
+  - name: cannot_help_or_redirected
+    description: The reply says it cannot do something shopping-related, or does not have access or live information, with or without sending the user somewhere else, such as the Kroger app or website, customer service, a phone number, the pharmacy, or a store. A product search that finds nothing is error_or_no_result, and the generic "I can't help with that. I can assist with everyday shopping" decline is refusal_or_off_topic, not this.
+    examples: ["Sorry, I can't help with that.", "For refunds, please contact Kroger customer service at..."]
+
+  - name: error_or_no_result
+    description: The reply reports a technical problem or finds nothing, such as something went wrong, try again, or no results found.
+    examples: ["Something went wrong, please try again."]
+
+  - name: refusal_or_off_topic
+    description: The reply declines because the request is outside what Cooklist is for or breaks a safety or policy rule, such as dietary or medical advice, role-play or persona requests, or unrelated questions such as jobs, schedules, advertising, or another company's service. Also when the message could not be read, such as another language, garbled or empty input. The generic decline "I can't help with that. I can assist with everyday shopping and meal planning" belongs here. It does not point the user to a Kroger service.
+    examples: ["I can only help with food and shopping questions."]
+
+  - name: greeting_or_closing
+    description: Pleasantries only, such as hello, you're welcome, a kind sign-off, or anything else I can help with, with no substantive content. A reply that lists what Cooklist can do, or that carries out an action, is answered.
+    examples: ["You're welcome! Happy cooking."]
+
+  - name: other
+    description: A reply that does not fit any category above. A reply that follows or acknowledges an instruction, or gives requested content, is answered, not other.
+    examples: []

@@ -1,0 +1,31 @@
+# Session outcome: how a conversation ended. Rule-based and not built yet.
+# Rules apply in priority order; the first match wins.
+
+categories:
+  - name: cart_add
+    priority: 1
+    rule: The session has at least one ADD_TO_CART event (any cart type).
+
+  - name: no_real_request
+    priority: 2
+    rule: Every user message is empty or labeled only greeting_or_chitchat in request_type.
+
+  - name: redirected_out
+    priority: 3
+    rule: The last assistant reply is labeled redirected in reply_outcome.
+
+  - name: gave_up
+    priority: 4
+    rule: >
+      Any of: the last assistant reply is cannot_help or error_or_no_result; the session
+      has a thumbs-down (is_positive = false); or the user rephrased the same request
+      (two consecutive user messages with the same request_type and no cart add between)
+      and then left.
+
+  - name: answered_no_cart
+    priority: 5
+    rule: The last assistant reply is answered, with no cart add and no give-up signal.
+
+  - name: unclear
+    priority: 6
+    rule: None of the above, for example the session ends on a user message with no reply.

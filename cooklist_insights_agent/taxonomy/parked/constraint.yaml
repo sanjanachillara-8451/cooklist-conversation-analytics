@@ -1,18 +1,7 @@
-# Constraint / modifier taxonomy: the conditions attached to a request (budget, diet, time...).
-#
-# Applies to: USER_MESSAGE text. Runs alongside request_type (a message has one or more
-# request types AND zero or more constraints). Used for trend questions like
-# "is budget a growing theme?" and to slice Q1/Q3/Q8.
-#
-# Same rules as every taxonomy here: never edit a frozen version, compare trends only
-# within the same version + endpoint, keep "other" small, never paste real customer text.
+# Constraints on a request (budget, diet, time). Parked, not in use.
+# Changing a name or description changes how history is labeled; relabel past data if you do.
 
-version: v1
-status: draft
-source: drafted from domain knowledge and the Q1 top-20 output; not yet validated on a sample
-applies_to: USER_MESSAGE
-output_mode: multi   # several constraints per message is normal
-method: ai_classify
+output_mode: multi
 endpoint: gemini-2.5-flash
 
 categories:

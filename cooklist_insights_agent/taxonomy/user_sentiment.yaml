@@ -1,0 +1,24 @@
+# User sentiment: how the user seems to feel in a message. One label per message.
+# Changing a name or description changes how history is labeled; relabel past data if you do.
+
+output_mode: single
+endpoint: gemini-2.5-flash
+
+categories:
+  - name: satisfied
+    description: The user expresses approval, thanks, or that the answer helped, such as great, perfect, thanks that works, or love it.
+    examples: ["perfect, thank you!", "that's exactly what I needed"]
+
+  - name: neutral
+    description: A plain request or statement with no clear emotion. Most shopping and recipe requests belong here.
+    examples: ["add eggs and milk", "dinner ideas for tonight"]
+
+    # Never reported. Gives unclear clarification questions somewhere to go so they do not inflate `frustrated`.
+  - name: confused
+    report: false
+    description: The user does not understand the reply or what Cooklist can do, or asks for clarification, such as what do you mean, I don't understand, or how do I.
+    examples: ["what do you mean?", "where did my list go"]
+
+  - name: frustrated
+    description: The user is annoyed or dissatisfied with Cooklist, such as saying the answer is wrong or unhelpful, repeating a request, complaining, or giving up.
+    examples: ["that's not what I asked", "this isn't helpful", "never mind"]
